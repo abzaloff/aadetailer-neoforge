@@ -240,6 +240,16 @@ class ADetailerArgs(BaseModel, extra=Extra.forbid):
 
         return p
 
+    def get_checkpoint_override(self) -> Optional[str]:
+        if self.ad_use_checkpoint and self.ad_checkpoint not in (
+            None,
+            "",
+            "None",
+            "Use same checkpoint",
+        ):
+            return self.ad_checkpoint
+        return None
+
     def is_mediapipe(self) -> bool:
         return self.ad_model.lower().startswith("mediapipe")
 

@@ -2,6 +2,8 @@
 import ast
 import importlib.util
 import json
+from contextlib import nullcontext
+from copy import copy
 from pathlib import Path
 import sys
 import tempfile
@@ -150,6 +152,62 @@ class EncoderTests(unittest.TestCase):
         with restore_selection_after_tab(True,p,self.opts,NS(),sd_models=model,set_config=set_config): pass
         model.forge_model_reload.assert_not_called()
         p.clear_prompt_cache.assert_not_called()
+
+    def test_checkpoint_only_tab_restores_main_before_next_tab(self):
+        source = ROOT / "scripts/!adetailer.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        method = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "postprocess_image"
+        )
+        method.decorator_list.clear()
+        model, set_config, outer, data = self.model_state()
+        state = NS()
+        main_hash = data.forge_hash
+        tabs = [
+            self.args(ad_use_checkpoint=True, ad_checkpoint="other"),
+            self.args(ad_use_checkpoint=True, ad_checkpoint="Use same checkpoint"),
+        ]
+        loaded_at_tab_start = []
+
+        def process_tab(p, pp, args, *, n):
+            loaded_at_tab_start.append(data.forge_hash)
+            if n == 0:
+                # Forge restores the configured checkpoint after processing,
+                # while the temporary checkpoint is still loaded.
+                data.forge_hash = "other checkpoint"
+            return False
+
+        env = {
+            "PPImage": object,
+            "copy": copy,
+            "ensure_pil_image": lambda image, mode: image,
+            "need_call_postprocess": lambda p: False,
+            "need_call_process": lambda p: False,
+            "CNHijackRestore": nullcontext,
+            "pause_total_tqdm": nullcontext,
+            "cn_allow_script_control": nullcontext,
+            "opts": self.opts,
+            "state": state,
+            "restore_selection_after_tab": lambda *args: restore_selection_after_tab(
+                *args, sd_models=model, set_config=set_config
+            ),
+        }
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), env)
+        script = NS(
+            is_ad_enabled=lambda *args: True,
+            get_i2i_init_image=lambda p, pp: pp.image,
+            get_args=lambda p, *args: tabs,
+            read_params_txt=lambda: "",
+            write_params_txt=Mock(),
+            _postprocess_image_inner=process_tab,
+        )
+
+        env["postprocess_image"](script, outer, NS(image=object()))
+
+        self.assertEqual(loaded_at_tab_start, [main_hash, main_hash])
+        model.forge_model_reload.assert_called_once()
+        set_config.assert_not_called()
 
     def test_cancel_restores_options_without_eager_reload(self):
         model,set_config,p,d=self.model_state()

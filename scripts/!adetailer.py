@@ -588,12 +588,8 @@ class AfterDetailerScript(scripts.Script):
         if args.ad_use_clip_skip:
             d["CLIP_stop_at_last_layers"] = args.ad_clip_skip
 
-        if (
-            args.ad_use_checkpoint
-            and args.ad_checkpoint
-            and args.ad_checkpoint not in ("None", "Use same checkpoint")
-        ):
-            d["sd_model_checkpoint"] = args.ad_checkpoint
+        if checkpoint := args.get_checkpoint_override():
+            d["sd_model_checkpoint"] = checkpoint
 
         if (
             args.ad_use_vae
@@ -1259,8 +1255,11 @@ class AfterDetailerScript(scripts.Script):
                     continue
                 if args.ad_hires_fix_only and not self.is_hires_pass(p):
                     continue
+                changes_model = bool(
+                    args.get_checkpoint_override() or args.ad_use_text_encoders
+                )
                 with restore_selection_after_tab(
-                    args.ad_use_text_encoders, p, opts, state
+                    changes_model, p, opts, state
                 ):
                     is_processed |= self._postprocess_image_inner(p, pp, args, n=n)
 

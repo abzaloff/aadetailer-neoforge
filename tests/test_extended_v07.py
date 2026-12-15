@@ -5,9 +5,9 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import torch
-import test_conditioning_cache as base
-import test_prewarm as pw
-import test_moss_shift
+from . import test_conditioning_cache as base
+from . import test_moss_shift
+from . import test_prewarm as pw
 from aaaaaa import ad_conditioning_cache as cc
 from aaaaaa.ad_reference_isolation import isolate_inner_references
 from aaaaaa.ad_diagnostics import diagnostic_inner

@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 import torch
 
-import test_conditioning_cache as base
+from . import test_conditioning_cache as base
 from aaaaaa import ad_conditioning_cache as cc
 from aaaaaa.ad_prewarm import plan_prewarm, run_prewarm
 
