@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from copy import copy
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import gradio as gr
@@ -25,6 +26,18 @@ from aaaaaa.helper import (
     preserve_prompts,
 )
 from aaaaaa.inpaint_size import align_inpaint_size
+from aaaaaa.ad_timing import emit as timing_log, profile_inner, timed
+from aaaaaa.ad_diagnostics import diagnostic_inner, describe_job, diagnostic_enabled, memory_snapshot
+from aaaaaa.ad_conditioning_cache import reuse_text_conditioning
+from aaaaaa.ad_prewarm import run_prewarm
+from aaaaaa.ad_text_encoders import (
+    encoder_choices, apply_encoder_override, restore_selection_after_tab,
+)
+from aaaaaa.ad_reference_isolation import isolate_inner_references
+from aaaaaa.ad_separate_checkpoint import prepare_separate_checkpoint
+from aaaaaa.ad_color_matching import color_matching
+from aaaaaa.ad_checkpoint_picker import checkpoint_choices
+from aaaaaa.ad_sequential_masks import align_sequential_mask
 from aaaaaa.p_method import (
     get_i,
     is_img2img_inpaint,
@@ -78,6 +91,7 @@ if not hasattr(devices, "cond_cast_float"):
 from modules.processing import (
     Processed,
     StableDiffusionProcessingImg2Img,
+    StableDiffusionProcessingTxt2Img,
     create_infotext,
     process_images,
 )
@@ -136,7 +150,10 @@ class AfterDetailerScript(scripts.Script):
         sampler_names = [sampler.name for sampler in all_samplers]
         scheduler_names = [x.label for x in schedulers]
 
-        checkpoint_list = modules.sd_models.checkpoint_tiles(use_short=True)
+        checkpoint_list = checkpoint_choices(
+            modules.sd_models.checkpoint_tiles(use_short=False),
+            modules.sd_models.checkpoint_tiles(use_short=True),
+        )
         vae_list = modules.shared_items.sd_vae_items()
 
         webui_info = WebuiInfo(
@@ -147,6 +164,7 @@ class AfterDetailerScript(scripts.Script):
             i2i_button=img2img_submit_button,
             checkpoints_list=checkpoint_list,
             vae_list=vae_list,
+            encoder_list=encoder_choices(),
         )
 
         components, infotext_fields = adui(num_models, is_img2img, webui_info)
@@ -583,7 +601,7 @@ class AfterDetailerScript(scripts.Script):
             and args.ad_vae not in ("None", "Use same VAE")
         ):
             d["sd_vae"] = args.ad_vae
-        return d
+        return apply_encoder_override(d, args, opts)
 
     def get_initial_noise_multiplier(self, _p, args: ADetailerArgs) -> float | None:
         return args.ad_noise_multiplier if args.ad_use_noise_multiplier else None
@@ -681,6 +699,19 @@ class AfterDetailerScript(scripts.Script):
         version_args = {}
         if schedulers:
             version_args.update(self.get_scheduler(p, args))
+
+        # Neo uses the same constructor argument for Shift / distilled guidance.
+        # Follow actual engine capabilities; never copy it across checkpoints.
+        if (type(p.sd_model).__module__.startswith("backend.diffusion_engine.")
+                and (getattr(p.sd_model, "use_shift", False)
+                     or getattr(p.sd_model, "use_distilled_cfg_scale", False))
+                and not override_settings.get("sd_model_checkpoint")
+                and hasattr(p, "distilled_cfg_scale")):
+            scale = p.distilled_cfg_scale
+            if self.is_hires_pass(p):
+                scale = getattr(p, "hr_distilled_cfg", scale)
+            if scale is not None:
+                version_args["distilled_cfg_scale"] = scale
 
         i2i = StableDiffusionProcessingImg2Img(
             init_images=[image],
@@ -939,6 +970,16 @@ class AfterDetailerScript(scripts.Script):
                 p2.width, p2.height, pred.bboxes[j]
             )
 
+    def before_process(self, p, *args_):
+        # Wall clock begins before Forge's checkpoint/conditioning setup. Only
+        # measure a single plain txt2img job, not the nested img2img passes.
+        if (isinstance(p, StableDiffusionProcessingTxt2Img)
+                and not getattr(p, "_ad_inner", False)
+                and not getattr(p, "enable_hr", False)
+                and p.batch_size == 1 and p.n_iter == 1
+                and self.is_ad_enabled(*args_)):
+            p._ad_v3_wall_start = perf_counter()
+
     @rich_traceback
     def process(self, p, *args_):
         if getattr(p, "_ad_disabled", False):
@@ -985,6 +1026,19 @@ class AfterDetailerScript(scripts.Script):
         extra_params = self.extra_params(applicable_args)
         p.extra_generation_params.update(extra_params)
 
+    def process_before_every_sampling(self, p, *args_, **kwargs):
+        # Neo calls this after setup_conds, before sampler.sample. The encoder
+        # may already be resident; never activate another checkpoint or LoRA.
+        if not isinstance(p, StableDiffusionProcessingTxt2Img):
+            return
+        if getattr(p, "_ad_disabled", False) or getattr(p, "_ad_inner", False):
+            return
+        if not self.is_ad_enabled(*args_):
+            return
+        if not opts.data.get("ad_reuse_text_conditioning", True):
+            return
+        run_prewarm(self, p, self.get_args(p, *args_), opts, state)
+
     def before_hr(self, p, *args_):
         if getattr(p, "_ad_disabled", False):
             return
@@ -1005,24 +1059,26 @@ class AfterDetailerScript(scripts.Script):
 
         i = get_i(p)
 
-        i2i = self.get_i2i_p(p, args, pp.image)
-        ad_prompts, ad_negatives = self.get_prompt(p, args)
+        with timed("inner job/prompt preparation"):
+            i2i = self.get_i2i_p(p, args, pp.image)
+            ad_prompts, ad_negatives = self.get_prompt(p, args)
 
         is_mediapipe = args.is_mediapipe()
 
-        if is_mediapipe:
-            pred = mediapipe_predict(args.ad_model, pp.image, args.ad_confidence)
+        with timed("detector"):
+            if is_mediapipe:
+                pred = mediapipe_predict(args.ad_model, pp.image, args.ad_confidence)
 
-        else:
-            ad_model = self.get_ad_model(args.ad_model)
-            with disable_safe_unpickle():
-                pred = ultralytics_predict(
-                    ad_model,
-                    image=pp.image,
-                    confidence=args.ad_confidence,
-                    device=self.ultralytics_device,
-                    classes=args.ad_model_classes,
-                )
+            else:
+                ad_model = self.get_ad_model(args.ad_model)
+                with disable_safe_unpickle():
+                    pred = ultralytics_predict(
+                        ad_model,
+                        image=pp.image,
+                        confidence=args.ad_confidence,
+                        device=self.ultralytics_device,
+                        classes=args.ad_model_classes,
+                    )
 
         if pred.preview is None:
             print(
@@ -1030,7 +1086,8 @@ class AfterDetailerScript(scripts.Script):
             )
             return False
 
-        masks = self.pred_preprocessing(p, pred, args)
+        with timed("mask preprocessing"):
+            masks = self.pred_preprocessing(p, pred, args)
         shared.state.assign_current_image(pred.preview)
 
         self.save_image(
@@ -1040,7 +1097,10 @@ class AfterDetailerScript(scripts.Script):
             suffix="-ad-preview" + suffix(n, "-"),
         )
 
+        detection_size = pp.image.size
         steps = len(masks)
+        if diagnostic_enabled(opts):
+            timing_log(f"detector={args.ad_model}; masks={steps}; confidence={args.ad_confidence}")
         processed = None
         state.job_count += steps
 
@@ -1051,8 +1111,19 @@ class AfterDetailerScript(scripts.Script):
         base_width, base_height = i2i.width, i2i.height
         seed, subseed = self.get_seed(p)
         for j in range(steps):
-            p2.image_mask = masks[j]
+            # Native processing pops override entries; each mask owns a fresh dict.
+            p2.override_settings = dict(i2i.override_settings)
             p2.init_images[0] = ensure_pil_image(p2.init_images[0], "RGB")
+            # Whole-picture inpaint may return a differently sized canvas.
+            # The detector runs once; every later mask must follow that canvas.
+            p2.image_mask = align_sequential_mask(
+                masks[j], p2.init_images[0], detection_size=detection_size,
+                previous_pass=processed is not None,
+                only_masked=p2.inpaint_full_res, resize_mode=p2.resize_mode,
+            )
+            if p2.image_mask is not masks[j]:
+                print(f"[ADetailer sequential masks v0.12] mask {j + 1}/{steps}: "
+                      f"{masks[j].size} -> {p2.image_mask.size}")
             self.i2i_prompts_replace(p2, ad_prompts, ad_negatives, j)
 
             if re.match(r"^\s*\[SKIP\]\s*$", p2.prompt):
@@ -1067,7 +1138,7 @@ class AfterDetailerScript(scripts.Script):
                     print("[-] ADetailer: autotag not applied (no tags).")
 
             p2.width, p2.height = self.get_inpaint_size_for_mask(
-                p2.image_mask,
+                masks[j],  # Keep the original per-mask resolution calculation.
                 args,
                 fallback_width=base_width,
                 fallback_height=base_height,
@@ -1084,7 +1155,7 @@ class AfterDetailerScript(scripts.Script):
                 separate_size=args.ad_use_inpaint_width_height,
                 model_override=any(
                     key in p2.override_settings
-                    for key in ("sd_model_checkpoint", "sd_vae")
+                    for key in ("sd_model_checkpoint", "sd_vae", "forge_additional_modules")
                 ),
             )
             if requested_size != (p2.width, p2.height):
@@ -1100,20 +1171,56 @@ class AfterDetailerScript(scripts.Script):
             try:
                 # ADetailer needs ordinary inpaint, not ANIMA Edit. Its
                 # reference path can concatenate latents of different sizes.
-                with suspend_anima_reference(
+                with diagnostic_inner(p, p2, opts), suspend_anima_reference(
                     opts,
                     p2.sd_model,
                     checkpoint_override=bool(p2.override_settings.get("sd_model_checkpoint")),
-                ) as reference_suspended:
+                ) as reference_suspended, isolate_inner_references(
+                    p, p2, enabled=opts.data.get("ad_isolate_inner_references", True),
+                ) as isolated_model:
                     if reference_suspended:
                         print("[-] ADetailer: ANIMA Reference temporarily disabled for inpaint")
-                    processed = process_images(p2)
+                    timing_log(
+                        f"tab={n + 1} mask={j + 1}/{steps}; "
+                        f"engine={type(p2.sd_model).__name__}; "
+                        f"outer={p.width}x{p.height}; inner={p2.width}x{p2.height}; "
+                        f"steps={p2.steps}; denoise={p2.denoising_strength}; "
+                        f"cfg={p2.cfg_scale}; mask_bbox={p2.image_mask.getbbox()}"
+                    )
+                    if diagnostic_enabled(opts) and type(p2.sd_model).__name__ == "MOSSImage":
+                        timing_log(
+                            f"MOSS inpaint: outer shift={getattr(p, 'distilled_cfg_scale', None)}; "
+                            f"inner shift={getattr(p2, 'distilled_cfg_scale', None)}; "
+                            f"sampler={p2.sampler_name}; scheduler={getattr(p2, 'scheduler', None)}; "
+                            f"resize_mode={p2.resize_mode}; fill={p2.inpainting_fill}; "
+                            f"only_masked={p2.inpaint_full_res}; padding={p2.inpaint_full_res_padding}; "
+                            f"mask_blur={p2.mask_blur}; seed={p2.seed}"
+                        )
+                    if diagnostic_enabled(opts):
+                        describe_job(p2, opts, label="inner requested")
+                    # Never share Forge's main conditioning cache or a previous
+                    # mask's mutable native slots. Neo 2.33 uses slot 3 for metadata.
+                    p2.cached_c = [None, None, None]
+                    p2.cached_uc = [None, None, None]
+                    with reuse_text_conditioning(
+                        p2, opts,
+                        enabled=opts.data.get("ad_reuse_text_conditioning", True),
+                        outer_has_networks=bool(getattr(p, "extra_network_data", None)),
+                        isolated_model=isolated_model,
+                    ), prepare_separate_checkpoint(p, p2, opts), profile_inner(
+                        p2, diagnostics=diagnostic_enabled(opts), opts=opts
+                    ):
+                        with color_matching(p2, opts, enabled=args.ad_color_matching):
+                            processed = process_images(p2)
             except NansException as e:
                 msg = f"[-] ADetailer: 'NansException' occurred with {ordinal(n + 1)} settings.\n{e}"
                 print(msg, file=sys.stderr)
                 continue
             finally:
-                p2.close()
+                with timed("inner close"):
+                    p2.close()
+                if diagnostic_enabled(opts):
+                    memory_snapshot("after inner close")
 
             if not processed.images:
                 processed = None
@@ -1152,7 +1259,10 @@ class AfterDetailerScript(scripts.Script):
                     continue
                 if args.ad_hires_fix_only and not self.is_hires_pass(p):
                     continue
-                is_processed |= self._postprocess_image_inner(p, pp, args, n=n)
+                with restore_selection_after_tab(
+                    args.ad_use_text_encoders, p, opts, state
+                ):
+                    is_processed |= self._postprocess_image_inner(p, pp, args, n=n)
 
         if is_processed and not is_skip_img2img(p):
             self.save_image(
@@ -1166,6 +1276,12 @@ class AfterDetailerScript(scripts.Script):
                 p.scripts.process(copy_p)
 
         self.write_params_txt(params_txt_content)
+        start = vars(p).pop("_ad_v3_wall_start", None)
+        if start is not None:
+            timing_log(
+                f"main + ADetailer wall (before_process to postprocess_image): "
+                f"{perf_counter() - start:.3f}s"
+            )
 
 
 def on_after_component(component, **_kwargs):
@@ -1180,6 +1296,38 @@ def on_after_component(component, **_kwargs):
 
 def on_ui_settings():
     section = ("ADetailer", ADETAILER)
+    shared.opts.add_option(
+        "ad_debug_logging",
+        shared.OptionInfo(
+            default=False,
+            label="Detailed diagnostic logging",
+            section=section,
+        ).info("Logs actual model, prompt, parameters, cache decisions, phase timings and memory snapshots. No CUDA synchronization; prompt text may appear in shared logs."),
+    )
+    shared.opts.add_option(
+        "ad_isolate_inner_references",
+        shared.OptionInfo(
+            default=True,
+            label="Isolate reference state during ADetailer (experimental)",
+            section=section,
+        ).info("Krea 2 / MOSS / ANIMA / Qwen 2.1 / FLUX Kontext / Klein. Restores outer reference state and invalidates native prompt cache."),
+    )
+    shared.opts.add_option(
+        "ad_reuse_text_conditioning",
+        shared.OptionInfo(
+            default=True,
+            label="Reuse text conditioning (experimental, supported engines, no LoRA)",
+            section=section,
+        ).info("Independent CPU cache (128 MiB maximum); disable to compare timings."),
+    )
+    shared.opts.add_option(
+        "ad_prewarm_text_conditioning",
+        shared.OptionInfo(
+            default=True,
+            label="Prepare ADetailer text before main sampling (experimental)",
+            section=section,
+        ).info("Dimension-independent text encoders only, single txt2img, fixed prompt, no LoRA or active references. SDXL / FLUX keep size/guidance-dependent cache keys; no prewarm for these engines. Requires reuse text conditioning."),
+    )
     shared.opts.add_option(
         "ad_max_models",
         shared.OptionInfo(
