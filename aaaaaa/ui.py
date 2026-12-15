@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
 from types import SimpleNamespace
@@ -9,6 +9,8 @@ from typing import Any
 import gradio as gr
 
 from aaaaaa.conditional import InputAccordion
+from aaaaaa.ad_text_encoders import encoder_choices, paste_encoder_list
+from aaaaaa.ad_checkpoint_picker import SAME, filter_checkpoint_choices
 from adetailer import ADETAILER, __version__
 from adetailer.args import ALL_ARGS, MASK_MERGE_INVERT
 from controlnet_ext import controlnet_exists, controlnet_type, get_cn_models
@@ -59,8 +61,9 @@ class WebuiInfo:
     scheduler_names: list[str]
     t2i_button: gr.Button
     i2i_button: gr.Button
-    checkpoints_list: list[str]
+    checkpoints_list: list[tuple[str, str]]
     vae_list: list[str]
+    encoder_list: list[str] = field(default_factory=list)
 
 
 def gr_interactive(value: bool = True):
@@ -423,7 +426,11 @@ def one_ui_group(n: int, is_img2img: bool, webui_info: WebuiInfo):
         fn=on_generate_click, inputs=all_inputs, outputs=state, queue=False
     )
 
-    infotext_fields = [(getattr(w, attr), name + suffix(n)) for attr, name in ALL_ARGS]
+    infotext_fields = [
+        (getattr(w, attr), partial(paste_encoder_list, key=name + suffix(n))
+         if attr == "ad_text_encoders" else name + suffix(n))
+        for attr, name in ALL_ARGS
+    ]
 
     return state, infotext_fields
 
@@ -551,6 +558,12 @@ def inpainting(w: Widgets, n: int, is_img2img: bool, webui_info: WebuiInfo):  # 
                 visible=True,
                 elem_id=eid("ad_denoising_strength"),
             )
+
+        w.ad_color_matching = gr.Checkbox(
+            label="Color matching (mask boundary)" + suffix(n),
+            value=False, elem_id=eid("ad_color_matching"),
+            info="Match colours near the mask edge before blending; preserve central details.",
+        )
 
         with gr.Row():
             with gr.Column(variant="compact"):
@@ -698,14 +711,27 @@ def inpainting(w: Widgets, n: int, is_img2img: bool, webui_info: WebuiInfo):  # 
                     elem_id=eid("ad_use_checkpoint"),
                 )
 
-                ckpts = ["Use same checkpoint", *webui_info.checkpoints_list]
-
+                ckpts = webui_info.checkpoints_list
+                checkpoint_search = gr.Textbox(
+                    label="Search checkpoints" + suffix(n),
+                    placeholder="Name or folder (e.g. Krea 2)",
+                    value="", lines=1, elem_id=eid("ad_checkpoint_search"),
+                )
                 w.ad_checkpoint = gr.Dropdown(
                     label="ADetailer checkpoint" + suffix(n),
                     choices=ckpts,
-                    value=ckpts[0],
-                    visible=True,
+                    value=SAME,
+                    visible=True, interactive=True, filterable=True,
                     elem_id=eid("ad_checkpoint"),
+                )
+                def filter_checkpoints(query, selected):
+                    return gr.update(
+                        choices=filter_checkpoint_choices(ckpts, query, selected),
+                        value=selected,
+                    )
+                checkpoint_search.input(
+                    filter_checkpoints, inputs=[checkpoint_search, w.ad_checkpoint],
+                    outputs=w.ad_checkpoint, queue=False,
                 )
 
             with gr.Column(variant="compact"):
@@ -725,6 +751,30 @@ def inpainting(w: Widgets, n: int, is_img2img: bool, webui_info: WebuiInfo):  # 
                     visible=True,
                     elem_id=eid("ad_vae"),
                 )
+
+        with gr.Row(), gr.Column(variant="compact"):
+            w.ad_use_text_encoders = gr.Checkbox(
+                label="Use separate text encoders" + suffix(n),
+                value=False, elem_id=eid("ad_use_text_encoders"),
+            )
+            with gr.Row():
+                w.ad_text_encoders = gr.Dropdown(
+                    label="ADetailer text encoders" + suffix(n),
+                    choices=webui_info.encoder_list, value=[], multiselect=True,
+                    interactive=False, elem_id=eid("ad_text_encoders"),
+                    info="Empty selection = built-in encoders. VAE is controlled separately.",
+                )
+                refresh_encoders = gr.Button("↻", size="sm", scale=0,
+                                             min_width=40, elem_id=eid("ad_refresh_encoders"))
+            w.ad_use_text_encoders.change(
+                gr_interactive, inputs=w.ad_use_text_encoders,
+                outputs=w.ad_text_encoders, queue=False,
+            )
+            # Rescan using Forge's native catalog, without changing its selection.
+            refresh_encoders.click(
+                lambda: gr.update(choices=encoder_choices(refresh=True)),
+                outputs=w.ad_text_encoders, queue=False,
+            )
 
         with gr.Row(), gr.Column(variant="compact"):
             w.ad_use_sampler = gr.Checkbox(

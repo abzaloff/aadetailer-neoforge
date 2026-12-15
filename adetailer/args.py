@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import UserList
 from dataclasses import dataclass
 from enum import Enum
@@ -10,6 +11,7 @@ try:
     from pydantic.v1 import (
         BaseModel,
         Extra,
+        Field,
         NonNegativeFloat,
         NonNegativeInt,
         PositiveInt,
@@ -21,6 +23,7 @@ except ImportError:
     from pydantic import (
         BaseModel,
         Extra,
+        Field,
         NonNegativeFloat,
         NonNegativeInt,
         PositiveInt,
@@ -78,6 +81,7 @@ class ADetailerArgs(BaseModel, extra=Extra.forbid):
     ad_x_offset: int = 0
     ad_y_offset: int = 0
     ad_mask_merge_invert: Literal["None", "Merge", "Merge and Invert"] = "None"
+    ad_color_matching: bool = False
     ad_mask_blur: NonNegativeInt = 4
     ad_denoising_strength: confloat(ge=0.0, le=1.0) = 0.4
     ad_inpaint_only_masked: bool = True
@@ -94,6 +98,8 @@ class ADetailerArgs(BaseModel, extra=Extra.forbid):
     ad_checkpoint: Optional[str] = None
     ad_use_vae: bool = False
     ad_vae: Optional[str] = None
+    ad_use_text_encoders: bool = False
+    ad_text_encoders: list[str] = Field(default_factory=list)
     ad_use_sampler: bool = False
     ad_sampler: str = "DPM++ 2M Karras"
     ad_scheduler: str = "Use same scheduler"
@@ -159,6 +165,7 @@ class ADetailerArgs(BaseModel, extra=Extra.forbid):
         ppop("ADetailer x offset", cond=0)
         ppop("ADetailer y offset", cond=0)
         ppop("ADetailer mask merge invert", cond="None")
+        ppop("ADetailer color matching")
         ppop("ADetailer inpaint only masked", ["ADetailer inpaint padding"])
         ppop(
             "ADetailer use inpaint width height",
@@ -186,6 +193,12 @@ class ADetailerArgs(BaseModel, extra=Extra.forbid):
             "ADetailer use separate VAE",
             ["ADetailer use separate VAE", "ADetailer VAE"],
         )
+        ppop(
+            "ADetailer use separate text encoders",
+            ["ADetailer use separate text encoders", "ADetailer text encoders"],
+        )
+        if "ADetailer text encoders" in p:
+            p["ADetailer text encoders"] = json.dumps(self.ad_text_encoders, ensure_ascii=False)
         ppop(
             "ADetailer use separate sampler",
             [
@@ -260,6 +273,7 @@ _all_args = [
     ("ad_dilate_erode", "ADetailer dilate erode"),
     ("ad_mask_merge_invert", "ADetailer mask merge invert"),
     ("ad_mask_blur", "ADetailer mask blur"),
+    ("ad_color_matching", "ADetailer color matching"),
     ("ad_denoising_strength", "ADetailer denoising strength"),
     ("ad_inpaint_only_masked", "ADetailer inpaint only masked"),
     ("ad_inpaint_only_masked_padding", "ADetailer inpaint padding"),
@@ -275,6 +289,8 @@ _all_args = [
     ("ad_checkpoint", "ADetailer checkpoint"),
     ("ad_use_vae", "ADetailer use separate VAE"),
     ("ad_vae", "ADetailer VAE"),
+    ("ad_use_text_encoders", "ADetailer use separate text encoders"),
+    ("ad_text_encoders", "ADetailer text encoders"),
     ("ad_use_sampler", "ADetailer use separate sampler"),
     ("ad_sampler", "ADetailer sampler"),
     ("ad_scheduler", "ADetailer scheduler"),
